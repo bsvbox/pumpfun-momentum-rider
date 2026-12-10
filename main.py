@@ -21,6 +21,7 @@ entries run dry. No clock, no randomness, no network: two runs on the same
 data produce the same action log.
 """
 
+import hashlib
 import json
 import re
 import sys
@@ -38,15 +39,15 @@ _U64_RE = re.compile(r"0|[1-9][0-9]{0,19}")
 
 # ---- strategy parameters (SOL units unless noted, slots are ~0.4 s) ----
 WINDOW = 30            # entry lookback, in slots
-MIN_NET_SOL = 1.0      # net buy SOL (buys minus sells) over the window
+MIN_NET_SOL = 0.5      # net buy SOL (buys minus sells) over the window
 MIN_BUYS = 3           # buy trades in the window
-MIN_BUYERS = 4         # distinct buying wallets in the window
-MIN_PRICE_UP = 0.05    # price now vs window start, minus 1
+MIN_BUYERS = 3         # distinct buying wallets in the window
+MIN_PRICE_UP = 0.04    # price now vs window start, minus 1
 MAX_PRICE_UP = 2.0     # skip curves that already ran too far in one window
 NEAR_HIGH = 0.95       # price now must be at least this share of window high
-MIN_RQ_SOL = 2.0       # curve real SOL at entry, lower bound
-MAX_RQ_SOL = 60.0      # curve real SOL at entry, upper bound
-MIN_AGE = 400          # slots since CreateEvent before an entry is allowed
+MIN_RQ_SOL = 1.0       # curve real SOL at entry, lower bound
+MAX_RQ_SOL = 100.0     # curve real SOL at entry, upper bound
+MIN_AGE = 250          # slots since CreateEvent before an entry is allowed
 STAKE_SOL = 1.0        # most SOL into one position in total
 FIRST_BUY_SOL = 0.05   # first buy of a position
 ADD_SOL = 0.2          # each add-on buy while the signal holds
@@ -79,6 +80,13 @@ class ProtocolError(Exception):
 
 class OrderError(Exception):
     pass
+
+
+def in_sample(mint):
+    """The harness universe sample: sha256 of the mint's UTF-8 base58 text,
+    read as a big-endian integer, mod 16 equals 15."""
+    digest = hashlib.sha256(mint.encode("utf-8")).digest()
+    return int.from_bytes(digest, "big") % 16 == 15
 
 
 def log(*args):
@@ -114,13 +122,15 @@ class Curve:
 class Tape:
     """A curve's recent trades: (slot, is_buy, sol, user, price)."""
 
-    __slots__ = ("trades",)
+    __slots__ = ("trades", "last_trade")
 
     def __init__(self):
         self.trades = []
+        self.last_trade = -1
 
     def add(self, slot, is_buy, sol, user, price):
         self.trades.append((slot, is_buy, sol, user, price))
+        self.last_trade = slot
         # Prune anything older than the longest lookback we ever need.
         cutoff = slot - max(MAX_HOLD, 1600)
         i = 0
@@ -201,6 +211,7 @@ class Bot:
         self.last_exit = {}       # mint -> slot of last exit
         self.coins_traded = set()
         self.fills = 0
+        self.rejected_until = {}  # mint -> slot: do not retry before this
         self.first_slot = None
         self.end_slot = None
         window = hello.get("window") or {}
@@ -262,6 +273,11 @@ class Bot:
             if fill.get("status") == "filled":
                 self.fills += 1
                 self.coins_traded.add(fill["mint"])
+            elif fill.get("status") == "rejected":
+                # A rejected order means this mint is not tradeable right
+                # now (not in the harness universe, complete, capped);
+                # back off instead of hammering it every batch.
+                self.rejected_until[fill["mint"]] = self.slot + 300
         account = batch["account"]
         self.cash = int(account["cash_lamports"])
         self.positions = {}
@@ -368,8 +384,14 @@ class Bot:
                         del self.held[mint]
         # Positions the harness flattened (or sold) without our exit: drop
         # their Held record so they can be re-entered after cooldown.
+        # Keep records whose buy is still in flight (fills land a couple
+        # of slots after the order) or that were just opened: deleting
+        # them before the fill arrives would leave the position unmanaged.
+        pending_buys = {o["mint"] for o in self.pending.values()
+                        if o["side"] == "buy"}
         for mint in list(self.held):
-            if mint not in self.positions:
+            if mint not in self.positions and mint not in pending_buys \
+                    and slot - self.held[mint].opened_slot > 10:
                 del self.held[mint]
 
         # 2. Entries: curves whose tape fired new trades this batch.
@@ -398,6 +420,10 @@ class Bot:
             if curve is None or curve.complete:
                 continue
             if curve.created_slot is None:
+                continue
+            if not in_sample(mint):
+                continue
+            if self.rejected_until.get(mint, -1) > slot:
                 continue
             if slot - curve.created_slot < MIN_AGE:
                 continue
@@ -487,46 +513,63 @@ class Bot:
                 held.filled = True
 
         # 4. Guardrail probes: tiny round trips when the coin pace lags.
+        #    Only mints the harness can trade: their CreateEvent was
+        #    delivered in this run (created_slot set) and they pass the
+        #    universe sample. Only recently active, liquid curves, most
+        #    recent first, and never while the position cap is full.
         if self.first_slot is not None and len(orders) < max_orders:
             total = self.end_slot - self.first_slot if self.end_slot \
                 else PACE_SLOTS
             elapsed = slot - self.first_slot
             if total > 0 and elapsed > total // 4:
                 want = TARGET_COINS * elapsed / total
-                if len(self.coins_traded) + MAX_PROBES <= want + 1 and \
-                        len(self.coins_traded) < TARGET_COINS:
-                    for mint in list(self.curves):
-                        if len(orders) >= max_orders:
-                            break
-                        if mint in self.held or mint in self.positions:
-                            continue
-                        if mint in self.coins_traded:
-                            continue
-                        curve = self.curves[mint]
-                        if curve.complete or curve.real_sol() < 5.0:
-                            continue
-                        pending_buy = any(
-                            o["side"] == "buy" and o["mint"] == mint
-                            for o in self.pending.values())
-                        if pending_buy:
-                            continue
-                        cap = self.max_buy_lamports(mint)
-                        amount = min(int(PROBE_SOL * LAMPORTS_PER_SOL), cap)
-                        if amount < int(MIN_BUY_SOL * LAMPORTS_PER_SOL):
-                            continue
-                        if free < amount + tx:
-                            continue
-                        orders.append({
-                            "side": "buy", "mint": mint,
-                            "quote_lamports": str(amount),
-                            "max_slippage_bps": BUY_SLIP_BPS,
-                        })
-                        self.held[mint] = Held(slot, curve.price())
-                        self.held[mint].invested = amount / LAMPORTS_PER_SOL
-                        self.held[mint].filled = False
-                        self.entries[mint] = self.entries.get(mint, 0) + 1
-                        free -= amount + tx
-                        break
+                if len(self.coins_traded) < TARGET_COINS and \
+                        len(self.coins_traded) < want + 1:
+                    if self.committed_positions() < MAX_MAIN:
+                        fresh = [m for m, c in self.curves.items()
+                                 if c.created_slot is not None
+                                 and in_sample(m)
+                                 and self.tapes[m].last_trade >= slot - 150
+                                 and c.real_sol() >= 1.0]
+                        fresh.sort(key=lambda m: self.tapes[m].last_trade,
+                                   reverse=True)
+                        probes_sent = 0
+                        for mint in fresh:
+                            if len(orders) >= max_orders or probes_sent >= 2:
+                                break
+                            if mint in self.held or mint in self.positions:
+                                continue
+                            if mint in self.coins_traded:
+                                continue
+                            if self.rejected_until.get(mint, -1) > slot:
+                                continue
+                            curve = self.curves[mint]
+                            if curve.complete:
+                                continue
+                            pending_buy = any(
+                                o["side"] == "buy" and o["mint"] == mint
+                                for o in self.pending.values())
+                            if pending_buy:
+                                continue
+                            cap = self.max_buy_lamports(mint)
+                            amount = min(int(PROBE_SOL * LAMPORTS_PER_SOL),
+                                         cap)
+                            if amount < int(MIN_BUY_SOL * LAMPORTS_PER_SOL):
+                                continue
+                            if free < amount + tx:
+                                continue
+                            orders.append({
+                                "side": "buy", "mint": mint,
+                                "quote_lamports": str(amount),
+                                "max_slippage_bps": BUY_SLIP_BPS,
+                            })
+                            self.held[mint] = Held(slot, curve.price())
+                            self.held[mint].invested = \
+                                amount / LAMPORTS_PER_SOL
+                            self.held[mint].filled = False
+                            self.entries[mint] = self.entries.get(mint, 0) + 1
+                            free -= amount + tx
+                            probes_sent += 1
 
         # 5. Probe exits: sell a probe as soon as its buy lands.
         for mint in list(self.held):
