@@ -8,17 +8,17 @@ slot. Amounts on the wire are u64 decimal strings; this file converts them
 to ints and back. Diagnostics go to stderr only, stdout carries replies.
 
 Strategy, in brief: watch every bonding curve's tape of trades. A curve
-becomes a buy only once it is mature (a few hundred slots old, so bundled
-launches that get dumped right away are skipped) and its recent tape shows
-real momentum: net SOL flowing in over a short window, several distinct
-buyers, price up and sitting near its window high, real SOL inside a sane
-band. The first buy is small; the position is pyramided into strength only,
-up to a fixed stake. A position is sold whole on a stop loss, a trailing
+becomes a buy only once it is mature (at least 100 slots old) and its
+100-slot tape shows real momentum: several SOL of net inflow, several
+distinct buyers, price up and sitting near its window high, real SOL
+inside a sane band. The buy is a single small stake of 0.05 SOL, never
+pyramided: on this data, adding to positions only amplified the dumps.
+A position is sold whole on a tight stop loss, a take profit, a trailing
 stop armed once it is up, a fade in net flow, a single large sell, or a
-time limit. Tiny probe round trips keep the run above the guardrail pace
-(20 distinct coins with round trips of at least 0.01 SOL) when momentum
-entries run dry. No clock, no randomness, no network: two runs on the same
-data produce the same action log.
+short time limit. Tiny probe round trips keep the run above the guardrail
+pace (20 distinct coins with round trips of at least 0.01 SOL) when
+momentum entries run dry. No clock, no randomness, no network: two runs
+on the same data produce the same action log.
 """
 
 import hashlib
@@ -38,29 +38,27 @@ _CLIENT_ID_RE = re.compile(r"[A-Za-z0-9-][A-Za-z0-9_-]{0,63}")
 _U64_RE = re.compile(r"0|[1-9][0-9]{0,19}")
 
 # ---- strategy parameters (SOL units unless noted, slots are ~0.4 s) ----
-WINDOW = 30            # entry lookback, in slots
-MIN_NET_SOL = 0.5      # net buy SOL (buys minus sells) over the window
-MIN_BUYS = 3           # buy trades in the window
-MIN_BUYERS = 3         # distinct buying wallets in the window
-MIN_PRICE_UP = 0.04    # price now vs window start, minus 1
+WINDOW = 100           # entry lookback, in slots
+MIN_NET_SOL = 3.0      # net buy SOL (buys minus sells) over the window
+MIN_BUYS = 5           # buy trades in the window
+MIN_BUYERS = 8         # distinct buying wallets in the window
+MIN_PRICE_UP = 0.05    # price now vs window start, minus 1
 MAX_PRICE_UP = 2.0     # skip curves that already ran too far in one window
 NEAR_HIGH = 0.95       # price now must be at least this share of window high
 MIN_RQ_SOL = 1.0       # curve real SOL at entry, lower bound
 MAX_RQ_SOL = 100.0     # curve real SOL at entry, upper bound
-MIN_AGE = 250          # slots since CreateEvent before an entry is allowed
-STAKE_SOL = 1.0        # most SOL into one position in total
-FIRST_BUY_SOL = 0.05   # first buy of a position
-ADD_SOL = 0.2          # each add-on buy while the signal holds
-ADD_NET_SOL = 0.5      # add only while net SOL over the window is at least this
+MIN_AGE = 100          # slots since CreateEvent before an entry is allowed
+FIRST_BUY_SOL = 0.05   # the single buy of a position; never pyramided
 MIN_BUY_SOL = 0.01     # smallest buy worth sending
 BUY_SLIP_BPS = 1500    # slippage on buys; sells always go out at 10000
-STOP_LOSS = 0.20       # sell when value falls to cost * (1 - STOP_LOSS)
-TRAIL = 0.30           # trailing stop: sell when value falls to peak * (1 - TRAIL)
-TRAIL_ARM = 0.05       # trailing stop arms once value reached cost * (1 + TRAIL_ARM)
+STOP_LOSS = 0.08       # sell when value falls to cost * (1 - STOP_LOSS)
+TAKE_PROFIT = 0.30     # sell when value reaches cost * (1 + TAKE_PROFIT)
+TRAIL = 0.15           # trailing stop: sell when value falls to peak * (1 - TRAIL)
+TRAIL_ARM = 0.25       # trailing stop arms once value reached cost * (1 + TRAIL_ARM)
 FADE_WINDOW = 15       # exit when net SOL over this window falls below -FADE_NET_SOL
 FADE_NET_SOL = 0.5
 BIG_SELL_SOL = 5.0     # exit on any single recorded sell of at least this
-MAX_HOLD = 1500        # exit after this many slots held
+MAX_HOLD = 250         # exit after this many slots held
 HOLD_IF_UP = 0.20      # the time limit does not apply while up at least this
 COOLDOWN = 150         # slots to wait after an exit before re-entering a curve
 MAX_ENTRIES = 2        # most entries per curve over the run
@@ -357,6 +355,8 @@ class Bot:
                 reason = None
                 if value <= cost * (1.0 - STOP_LOSS):
                     reason = "stop"
+                elif value >= cost * (1.0 + TAKE_PROFIT):
+                    reason = "takeprofit"
                 elif held.peak_value >= cost * (1.0 + TRAIL_ARM) and \
                         value <= held.peak_value * (1.0 - TRAIL):
                     reason = "trail"
@@ -463,51 +463,7 @@ class Bot:
             free -= amount + tx
             exposure += amount / LAMPORTS_PER_SOL
 
-        # 3. Pyramid: add to open positions while the price is at or above
-        #    the last buy's decision price and net inflow still holds.
-        for mint in list(self.held):
-            if len(orders) >= max_orders:
-                break
-            if mint not in self.positions or mint in selling:
-                continue
-            held = self.held[mint]
-            if not held.filled:
-                continue
-            if held.invested >= STAKE_SOL:
-                continue
-            curve = self.curves.get(mint)
-            if curve is None or curve.complete:
-                continue
-            price = curve.price()
-            if price < held.last_add_price:
-                continue
-            tape = self.tapes.get(mint)
-            if tape is None:
-                continue
-            net, _b, _n, _s, _h = tape.window_stats(slot, WINDOW)
-            if net < ADD_NET_SOL:
-                continue
-            if exposure + ADD_SOL > MAX_EXPOSURE_SOL:
-                continue
-            cap = self.max_buy_lamports(mint)
-            amount = min(int(ADD_SOL * LAMPORTS_PER_SOL),
-                         int((STAKE_SOL - held.invested) * LAMPORTS_PER_SOL),
-                         cap)
-            if amount < int(MIN_BUY_SOL * LAMPORTS_PER_SOL):
-                continue
-            if free < amount + tx:
-                continue
-            orders.append({
-                "side": "buy", "mint": mint,
-                "quote_lamports": str(amount),
-                "max_slippage_bps": BUY_SLIP_BPS,
-            })
-            held.invested += amount / LAMPORTS_PER_SOL
-            held.last_add_price = price
-            free -= amount + tx
-            exposure += amount / LAMPORTS_PER_SOL
-
-        # Mark positions whose buy fills landed, so pyramiding can start.
+        # Mark positions whose buy fills landed, so exits can manage them.
         for mint, held in self.held.items():
             if mint in self.positions and not held.filled:
                 held.filled = True
