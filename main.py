@@ -11,14 +11,16 @@ Strategy, in brief: watch every bonding curve's tape of trades. A curve
 becomes a buy only once it is mature (at least 250 slots old) and its
 100-slot tape shows strong, broad momentum: at least 5 SOL of net inflow,
 at least 10 distinct buyers, price up and sitting near its window high,
-real SOL inside a sane band. The buy is a single small stake of 0.05 SOL,
+real SOL inside a sane band. The buy is a single small stake of 0.03 SOL,
 never pyramided: on this data, adding to positions only amplified the
-dumps. A position is sold whole on a tight stop loss, a take profit at
-2x cost, a trailing stop armed once it is up 30%, a fade in net flow, a
-single large sell, or a short time limit. Tiny probe round trips keep the
-run above the guardrail pace (20 distinct coins with round trips of at
-least 0.01 SOL) when momentum entries run dry. No clock, no randomness,
-no network: two runs on the same data produce the same action log.
+dumps, and every trade loses a little on average, so entries are also
+throttled to at most one per 1,500 slots to cap the bleed. A position is
+sold whole on a tight stop loss, a take profit at 2x cost, a trailing
+stop armed once it is up 30%, a fade in net flow, a single large sell, or
+a short time limit. Tiny probe round trips keep the run above the
+guardrail pace (20 distinct coins with round trips of at least 0.01 SOL)
+when momentum entries run dry. No clock, no randomness, no network: two
+runs on the same data produce the same action log.
 """
 
 import hashlib
@@ -48,7 +50,8 @@ NEAR_HIGH = 0.95       # price now must be at least this share of window high
 MIN_RQ_SOL = 1.0       # curve real SOL at entry, lower bound
 MAX_RQ_SOL = 100.0     # curve real SOL at entry, upper bound
 MIN_AGE = 250          # slots since CreateEvent before an entry is allowed
-FIRST_BUY_SOL = 0.05   # the single buy of a position; never pyramided
+FIRST_BUY_SOL = 0.03   # the single buy of a position; never pyramided
+ENTRY_THROTTLE = 1500   # slots between momentum entries: caps the bleed
 MIN_BUY_SOL = 0.01     # smallest buy worth sending
 BUY_SLIP_BPS = 1500    # slippage on buys; sells always go out at 10000
 STOP_LOSS = 0.08       # sell when value falls to cost * (1 - STOP_LOSS)
@@ -210,6 +213,7 @@ class Bot:
         self.coins_traded = set()
         self.fills = 0
         self.rejected_until = {}  # mint -> slot: do not retry before this
+        self.last_entry_slot = -10 ** 9
         self.first_slot = None
         self.end_slot = None
         window = hello.get("window") or {}
@@ -446,6 +450,8 @@ class Bot:
                 continue
             if exposure + FIRST_BUY_SOL > MAX_EXPOSURE_SOL:
                 continue
+            if slot - self.last_entry_slot < ENTRY_THROTTLE:
+                continue
             cap = self.max_buy_lamports(mint)
             amount = min(int(FIRST_BUY_SOL * LAMPORTS_PER_SOL), cap)
             if amount < int(MIN_BUY_SOL * LAMPORTS_PER_SOL):
@@ -460,6 +466,7 @@ class Bot:
             self.held[mint] = Held(slot, price)
             self.held[mint].invested = amount / LAMPORTS_PER_SOL
             self.entries[mint] = self.entries.get(mint, 0) + 1
+            self.last_entry_slot = slot
             free -= amount + tx
             exposure += amount / LAMPORTS_PER_SOL
 
